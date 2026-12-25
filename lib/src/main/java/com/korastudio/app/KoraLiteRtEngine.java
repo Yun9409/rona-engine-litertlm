@@ -230,9 +230,11 @@ public final class KoraLiteRtEngine {
                         host.ensureAllLocalEnginesUnloaded("loadLiteRtModel");
 
                         long modelBytes = modelFile.length();
-                        if (modelBytes > 2L * 1024L * 1024L * 1024L) {
+                        long availRamBytes = host.getAvailableRamBytes();
+                        if (shouldSweepRamBeforeLiteRtLoad(modelBytes, availRamBytes)) {
                             host.sweepBackgroundAppsIfAllowed();
                             System.gc();
+                            availRamBytes = host.getAvailableRamBytes();
                         }
 
                         File cacheDir = new File(host.getContext().getCacheDir(), "litert_cache");
@@ -240,7 +242,6 @@ public final class KoraLiteRtEngine {
 
                         // Free-RAM-headroom-aware maxNumTokens up to 65,536 with automatic stepwise OOM fallback.
                         // Gemma 4 / ring2048 sliding-window checkpoints use far less KV-cache RAM than uniform-attention models.
-                        long availRamBytes = host.getAvailableRamBytes();
                         final int requestedTokens = Math.max(1024, Math.min(65536, maxTokens));
                         int initialTokens = requestedTokens;
                         String lowerModelName = modelFile.getName().toLowerCase(Locale.ROOT);
@@ -308,88 +309,112 @@ public final class KoraLiteRtEngine {
                             String npuDispatchDir = findLiteRtNpuDispatchDir();
                             if (npuDispatchDir == null) {
                                 npuNote = "NPU 디스패치 라이브러리(libLiteRtDispatch_*.so) 미설치로 GPU로 자동 전환됨";
-                            } else if (createLiteRtNpuBackend(npuDispatchDir) == null) {
-                                npuNote = "현재 LiteRT-LM SDK가 Backend.NPU를 지원하지 않아 GPU로 자동 전환됨";
                             } else {
-                                int[] npuLadder = buildLiteRtTokenLadder(initialTokens, Math.min(initialTokens, 2048));
-                                Backend npuVisionCandidate = enableVision ? createLiteRtNpuBackend(npuDispatchDir) : null;
-                                List<Backend> npuVisionList = new ArrayList<>();
-                                if (enableVision && npuVisionCandidate != null) {
-                                    npuVisionList.add(npuVisionCandidate);
-                                }
-                                if (enableVision) {
-                                    npuVisionList.add(new Backend.CPU(visionThreads, null));
-                                }
-                                npuVisionList.add(null);
-                                for (int idx = 0; idx < npuLadder.length; idx++) {
-                                    int tryTokens = npuLadder[idx];
-                                    boolean jumpTo4096 = false;
-                                    for (Backend visionBackend : npuVisionList) {
-                                        Backend npuBackend = createLiteRtNpuBackend(npuDispatchDir);
-                                        if (npuBackend == null) {
-                                            npuNote = "현재 LiteRT-LM SDK가 Backend.NPU를 지원하지 않아 GPU로 자동 전환됨";
-                                            break;
+                                Backend npuProbe = createLiteRtNpuBackend(npuDispatchDir);
+                                if (npuProbe == null) {
+                                    npuNote = "현재 LiteRT-LM SDK가 Backend.NPU를 지원하지 않아 GPU로 자동 전환됨";
+                                } else {
+                                    closeBackendQuietly(npuProbe);
+                                    npuProbe = null;
+                                    int[] npuLadder = buildLiteRtTokenLadder(initialTokens, Math.min(initialTokens, 2048));
+                                    Backend npuVisionCandidate = enableVision ? createLiteRtNpuBackend(npuDispatchDir) : null;
+                                    Backend adoptedNpuBackend = null;
+                                    Backend adoptedVisionBackend = null;
+                                    List<Backend> npuVisionList = new ArrayList<>();
+                                    try {
+                                        if (enableVision && npuVisionCandidate != null) {
+                                            npuVisionList.add(npuVisionCandidate);
                                         }
-                                        for (boolean trySpec : specPrefAttempts) {
-                                            boolean specApplied = false;
-                                            Object specCfg = null;
-                                            if (trySpec) {
-                                                specCfg = buildLiteRtSpeculativeConfig(true);
-                                                boolean flagApplied = setLiteRtSpeculativeDecoding(true);
-                                                specApplied = (specCfg != null) || flagApplied;
-                                                if (!specApplied) continue;
-                                            } else {
-                                                setLiteRtSpeculativeDecoding(false);
-                                                specCfg = buildLiteRtSpeculativeConfig(false);
-                                            }
-                                            Engine npuEngine = null;
-                                            try {
-                                                EngineConfig npuCfg = createLiteRtEngineConfig(
-                                                    modelFile.getAbsolutePath(),
-                                                    npuBackend,
-                                                    visionBackend,
-                                                    tryTokens,
-                                                    cacheDir.getAbsolutePath(),
-                                                    specCfg
-                                                );
-                                                npuEngine = new Engine(npuCfg);
-                                                npuEngine.initialize();
-                                                loaded = npuEngine;
-                                                loadedMaxTokens = tryTokens;
-                                                loadedHasVision = (visionBackend != null);
-                                                loadedSpeculative = specApplied;
-                                                StringBuilder label = new StringBuilder("NPU");
-                                                if (loadedHasVision) label.append(" + 비전");
-                                                if (specApplied) label.append(" · MTP");
-                                                if (tryTokens < requestedTokens) label.append(" (").append(tryTokens).append("ctx 자동조정)");
-                                                actualBackend = label.toString();
-                                                break;
-                                            } catch (Throwable npuEx) {
-                                                npuNote = npuEx.getMessage() != null ? npuEx.getMessage() : npuEx.getClass().getSimpleName();
-                                                if (npuEngine != null) {
-                                                    try { npuEngine.close(); } catch (Throwable ignored) {}
-                                                }
-                                                setLiteRtSpeculativeDecoding(false);
-                                                System.runFinalization();
-                                                System.gc();
-                                                try { Thread.sleep(200L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
-                                                if (tryTokens > 4096 && isLiteRtFixedContextError(npuEx)) {
-                                                    fixedContextFallbackTriggered = true;
-                                                    jumpTo4096 = true;
+                                        if (enableVision) {
+                                            npuVisionList.add(new Backend.CPU(visionThreads, null));
+                                        }
+                                        npuVisionList.add(null);
+                                        for (int idx = 0; idx < npuLadder.length; idx++) {
+                                            int tryTokens = npuLadder[idx];
+                                            boolean jumpTo4096 = false;
+                                            for (Backend visionBackend : npuVisionList) {
+                                                Backend npuBackend = createLiteRtNpuBackend(npuDispatchDir);
+                                                if (npuBackend == null) {
+                                                    npuNote = "현재 LiteRT-LM SDK가 Backend.NPU를 지원하지 않아 GPU로 자동 전환됨";
                                                     break;
                                                 }
+                                                try {
+                                                    for (boolean trySpec : specPrefAttempts) {
+                                                        boolean specApplied = false;
+                                                        Object specCfg = null;
+                                                        if (trySpec) {
+                                                            specCfg = buildLiteRtSpeculativeConfig(true);
+                                                            boolean flagApplied = setLiteRtSpeculativeDecoding(true);
+                                                            specApplied = (specCfg != null) || flagApplied;
+                                                            if (!specApplied) continue;
+                                                        } else {
+                                                            setLiteRtSpeculativeDecoding(false);
+                                                            specCfg = buildLiteRtSpeculativeConfig(false);
+                                                        }
+                                                        Engine npuEngine = null;
+                                                        try {
+                                                            EngineConfig npuCfg = createLiteRtEngineConfig(
+                                                                modelFile.getAbsolutePath(),
+                                                                npuBackend,
+                                                                visionBackend,
+                                                                tryTokens,
+                                                                cacheDir.getAbsolutePath(),
+                                                                specCfg
+                                                            );
+                                                            npuEngine = new Engine(npuCfg);
+                                                            npuEngine.initialize();
+                                                            loaded = npuEngine;
+                                                            adoptedNpuBackend = npuBackend;
+                                                            adoptedVisionBackend = visionBackend;
+                                                            loadedMaxTokens = tryTokens;
+                                                            loadedHasVision = (visionBackend != null);
+                                                            loadedSpeculative = specApplied;
+                                                            StringBuilder label = new StringBuilder("NPU");
+                                                            if (loadedHasVision) label.append(" + 비전");
+                                                            if (specApplied) label.append(" · MTP");
+                                                            if (tryTokens < requestedTokens) label.append(" (").append(tryTokens).append("ctx 자동조정)");
+                                                            actualBackend = label.toString();
+                                                            break;
+                                                        } catch (Throwable npuEx) {
+                                                            npuNote = npuEx.getMessage() != null ? npuEx.getMessage() : npuEx.getClass().getSimpleName();
+                                                            if (npuEngine != null) {
+                                                                try { npuEngine.close(); } catch (Throwable ignored) {}
+                                                            }
+                                                            setLiteRtSpeculativeDecoding(false);
+                                                            System.runFinalization();
+                                                            System.gc();
+                                                            try { Thread.sleep(200L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                                                            if (tryTokens > 4096 && isLiteRtFixedContextError(npuEx)) {
+                                                                fixedContextFallbackTriggered = true;
+                                                                jumpTo4096 = true;
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                } finally {
+                                                    if (npuBackend != null && npuBackend != adoptedNpuBackend) {
+                                                        closeBackendQuietly(npuBackend);
+                                                        npuBackend = null;
+                                                    }
+                                                }
+                                                if (loaded != null || jumpTo4096 || npuNote != null && npuNote.contains("지원하지 않아")) break;
+                                            }
+                                            if (loaded != null || (npuNote != null && npuNote.contains("지원하지 않아"))) break;
+                                            if (jumpTo4096) {
+                                                for (int k = idx + 1; k < npuLadder.length; k++) {
+                                                    if (npuLadder[k] == 4096) {
+                                                        idx = k - 1;
+                                                        break;
+                                                    }
+                                                }
                                             }
                                         }
-                                        if (loaded != null || jumpTo4096 || npuNote != null && npuNote.contains("지원하지 않아")) break;
-                                    }
-                                    if (loaded != null || (npuNote != null && npuNote.contains("지원하지 않아"))) break;
-                                    if (jumpTo4096) {
-                                        for (int k = idx + 1; k < npuLadder.length; k++) {
-                                            if (npuLadder[k] == 4096) {
-                                                idx = k - 1;
-                                                break;
-                                            }
+                                    } finally {
+                                        if (npuVisionCandidate != null && npuVisionCandidate != adoptedVisionBackend) {
+                                            closeBackendQuietly(npuVisionCandidate);
                                         }
+                                        npuVisionCandidate = null;
+                                        npuVisionList.clear();
                                     }
                                 }
                             }
@@ -1004,6 +1029,66 @@ public final class KoraLiteRtEngine {
             }
         }
         return null;
+    }
+
+    static boolean shouldSweepRamBeforeLiteRtLoad(long modelBytes, long availRamBytes) {
+        return modelBytes > 2L * 1024L * 1024L * 1024L
+            || (availRamBytes > 0L && (availRamBytes - modelBytes) < 2200L * 1024L * 1024L);
+    }
+
+    static int computeLiteRtReuseMaxAllowedTokens(int loadedMaxTokens) {
+        if (loadedMaxTokens <= 0) return Integer.MAX_VALUE;
+        return loadedMaxTokens <= 4096
+            ? Math.min(2350, loadedMaxTokens - Math.max(1700, (loadedMaxTokens * 42) / 100))
+            : (loadedMaxTokens - Math.max(1024, loadedMaxTokens / 4));
+    }
+
+    static boolean hasLiteRtReuseTokenHeadroom(int loadedMaxTokens, int usedTokens, int estIncomingTokens) {
+        if (loadedMaxTokens <= 0) return true;
+        return (usedTokens + estIncomingTokens) < computeLiteRtReuseMaxAllowedTokens(loadedMaxTokens);
+    }
+
+    static boolean matchesLiteRtCachedTranscript(
+        List<String> incomingPrefixFingerprints,
+        List<String> cachedTranscript,
+        String lastAltAssistantFp,
+        String lastAltUserFp
+    ) {
+        if (incomingPrefixFingerprints == null || cachedTranscript == null) return false;
+        int fpCount = incomingPrefixFingerprints.size();
+        if (fpCount != cachedTranscript.size()) return false;
+        for (int i = 0; i < fpCount; i++) {
+            String inFp = incomingPrefixFingerprints.get(i);
+            String cachedFp = cachedTranscript.get(i);
+            if (!Objects.equals(inFp, cachedFp)) {
+                if (i == fpCount - 1
+                    && lastAltAssistantFp != null
+                    && Objects.equals(inFp, lastAltAssistantFp)) {
+                    continue;
+                }
+                if ((i == fpCount - 2 || i == fpCount - 1)
+                    && lastAltUserFp != null
+                    && Objects.equals(inFp, lastAltUserFp)) {
+                    continue;
+                }
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static void closeBackendQuietly(Object backend) {
+        if (backend == null) return;
+        if (backend instanceof AutoCloseable) {
+            try {
+                ((AutoCloseable) backend).close();
+            } catch (Throwable ignored) {}
+            return;
+        }
+        try {
+            Method closeMethod = backend.getClass().getMethod("close");
+            closeMethod.invoke(backend);
+        } catch (Throwable ignored) {}
     }
 
     private static Backend createLiteRtNpuBackend(String dispatchDir) {
@@ -2376,11 +2461,7 @@ public final class KoraLiteRtEngine {
             + liteRtSpeculativeEnabled;
 
         boolean canReuse = false;
-        boolean disallowDynamic4kReuse = liteRtLoadedMaxTokens > 0
-            && liteRtLoadedMaxTokens <= 4096
-            && cachedLiteRtLastAltUserFp != null;
-        if (!disallowDynamic4kReuse
-            && cachedLiteRtConversation != null
+        if (cachedLiteRtConversation != null
             && cachedLiteRtEngineRef == eng
             && Objects.equals(cachedLiteRtSystemPrompt, trimmedSys)
             && Objects.equals(cachedLiteRtSamplerKey, samplerKey)
@@ -2393,34 +2474,17 @@ public final class KoraLiteRtEngine {
                 alive = false;
             }
             if (alive) {
-                boolean matches = true;
-                int fpCount = incomingPrefixFingerprints.size();
-                for (int i = 0; i < fpCount; i++) {
-                    String inFp = incomingPrefixFingerprints.get(i);
-                    String cachedFp = cachedLiteRtTranscript.get(i);
-                    if (!inFp.equals(cachedFp)) {
-                        if (i == fpCount - 1
-                            && cachedLiteRtLastAltAssistantFp != null
-                            && inFp.equals(cachedLiteRtLastAltAssistantFp)) {
-                            continue;
-                        }
-                        if ((i == fpCount - 2 || i == fpCount - 1)
-                            && cachedLiteRtLastAltUserFp != null
-                            && inFp.equals(cachedLiteRtLastAltUserFp)) {
-                            continue;
-                        }
-                        matches = false;
-                        break;
-                    }
-                }
+                boolean matches = matchesLiteRtCachedTranscript(
+                    incomingPrefixFingerprints,
+                    cachedLiteRtTranscript,
+                    cachedLiteRtLastAltAssistantFp,
+                    cachedLiteRtLastAltUserFp
+                );
                 if (matches && liteRtLoadedMaxTokens > 0) {
                     try {
                         int usedTokens = cachedLiteRtConversation.getTokenCount();
                         int estIncoming = estimateLiteRtTokens(lastUserText) + (lastUserImages.size() * 256);
-                        int maxAllowed = liteRtLoadedMaxTokens <= 4096
-                            ? Math.min(2350, liteRtLoadedMaxTokens - Math.max(1700, (liteRtLoadedMaxTokens * 42) / 100))
-                            : (liteRtLoadedMaxTokens - Math.max(1024, liteRtLoadedMaxTokens / 4));
-                        if (usedTokens + estIncoming >= maxAllowed) {
+                        if (!hasLiteRtReuseTokenHeadroom(liteRtLoadedMaxTokens, usedTokens, estIncoming)) {
                             matches = false;
                         }
                     } catch (Throwable ignored) {

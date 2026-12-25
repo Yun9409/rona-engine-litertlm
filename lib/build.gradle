@@ -24,6 +24,7 @@ dependencies {
 
     def liteRtLmVersion = project.findProperty('liteRtLmVersion') ?: '0.21.0'
     implementation "com.google.ai.edge.litertlm:litertlm-android:${liteRtLmVersion}"
+    testImplementation 'junit:junit:4.13.2'
 }
 
 afterEvaluate {
